@@ -1,0 +1,7 @@
+node_modules/
+package-lock.json.bak
+npm-debug.log*
+.env
+.env.*
+.DS_Store
+*.log

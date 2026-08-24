@@ -1,0 +1,24 @@
+{
+  "name": "obsidian-mcp-resilient-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A resilient stdio<->SSE MCP bridge that keeps Claude Code connected to the Obsidian Claude Code MCP plugin, reconnecting automatically instead of dying when Obsidian is closed or restarted.",
+  "type": "module",
+  "main": "index.mjs",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nekko4044-lgtm/obsidian-mcp-resilient-bridge.git"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "obsidian",
+    "claude-code",
+    "claude",
+    "bridge"
+  ],
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.30.0"
+  }
+}
