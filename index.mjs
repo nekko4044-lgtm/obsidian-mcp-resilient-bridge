@@ -35,6 +35,24 @@ const RECONNECT_DELAY_MS = 3000;
 const UNAVAILABLE_MESSAGE =
   'Obsidian сейчас не запущен - откройте приложение, соединение восстановится автоматически в течение нескольких секунд.';
 
+// How long the FIRST tools/resources/prompts "list" request of the process
+// is willing to wait for the upstream (Obsidian) connection before giving up
+// and answering with an empty list. This only softens the case where
+// Claude Code starts its session before Obsidian is open: Claude Code reads
+// the tool list once at session start and never refreshes it later, so if we
+// answer empty on that very first request, the session is stuck with no
+// Obsidian tools until a full restart - even if Obsidian opens moments
+// later. Kept conservative by default so it can't itself stall session
+// startup worse than the problem it's mitigating; override via env if you
+// want to wait longer.
+const DEFAULT_STARTUP_GRACE_MS = 10000;
+const STARTUP_GRACE_MS = (() => {
+  const raw = process.env.OBSIDIAN_MCP_STARTUP_GRACE_MS;
+  if (raw === undefined || raw === '') return DEFAULT_STARTUP_GRACE_MS;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_STARTUP_GRACE_MS;
+})();
+
 function log(...args) {
   const ts = new Date().toISOString();
   console.error(`[obsidian-mcp-bridge ${ts}]`, ...args);
@@ -51,6 +69,65 @@ function sleep(ms) {
 let upstreamClient = null;
 let upstreamConnected = false;
 let upstreamLoopRunning = false;
+
+// Resolvers waiting for the next successful upstream connection, used only
+// by the startup-grace-period logic below. Kept separate from the reconnect
+// loop itself - this is purely an observer, it never initiates or affects
+// connection attempts, so it can't race with `maintainUpstreamConnection`.
+let connectedWaiters = [];
+
+function notifyConnectedWaiters() {
+  const waiters = connectedWaiters;
+  connectedWaiters = [];
+  for (const resolve of waiters) resolve(true);
+}
+
+// Resolves true as soon as the upstream becomes connected, or false once
+// `timeoutMs` elapses without that happening - whichever comes first.
+function waitForUpstreamConnected(timeoutMs) {
+  if (upstreamConnected) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    let settled = false;
+    const onConnected = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(true);
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      const idx = connectedWaiters.indexOf(onConnected);
+      if (idx !== -1) connectedWaiters.splice(idx, 1);
+      resolve(false);
+    }, timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    connectedWaiters.push(onConnected);
+  });
+}
+
+// Per-method "have we already handled the first call?" flags. Only the very
+// first tools/list, resources/list and prompts/list request of the process
+// gets the startup grace period below - every later call (and every later
+// disconnect/reconnect cycle) keeps the original instant-degrade behavior.
+const startupGraceHandled = { tools: false, resources: false, prompts: false };
+
+async function awaitStartupGraceIfFirstCall(kind) {
+  if (startupGraceHandled[kind]) return;
+  // Mark consumed synchronously, before any await, so a second request of
+  // the same kind arriving while we're still waiting never re-enters this.
+  startupGraceHandled[kind] = true;
+  if (upstreamConnected || STARTUP_GRACE_MS <= 0) return;
+  log(
+    `Первый запрос ${kind}/list от Claude Code, Obsidian ещё не подключен - жду до ${STARTUP_GRACE_MS}мс, вдруг подключится...`,
+  );
+  const connected = await waitForUpstreamConnected(STARTUP_GRACE_MS);
+  log(
+    connected
+      ? `Obsidian подключился в течение grace period - отдаю реальный ${kind}/list.`
+      : `Grace period (${STARTUP_GRACE_MS}мс) истёк, Obsidian так и не подключился - отдаю пустой ${kind}/list как обычно.`,
+  );
+}
 
 function upstreamSupports(capability) {
   if (!upstreamConnected || !upstreamClient) return false;
@@ -104,6 +181,9 @@ async function connectUpstreamOnce() {
   upstreamClient = client;
   upstreamConnected = true;
   log('Подключено к Obsidian MCP (upstream).');
+  // Wake up any tools/resources/prompts "list" calls that are inside their
+  // startup grace period waiting for exactly this.
+  notifyConnectedWaiters();
   // Fire and forget - don't let a notification failure affect connection state.
   notifyDownstreamToolsChanged();
 }
@@ -151,6 +231,7 @@ const downstreamServer = new Server(
 // --- tools -------------------------------------------------------------
 
 downstreamServer.setRequestHandler(ListToolsRequestSchema, async (request) => {
+  await awaitStartupGraceIfFirstCall('tools');
   if (!upstreamSupports('tools')) return { tools: [] };
   try {
     return await upstreamClient.listTools(request.params);
@@ -181,6 +262,7 @@ downstreamServer.setRequestHandler(CallToolRequestSchema, async (request) => {
 // --- resources -----------------------------------------------------------
 
 downstreamServer.setRequestHandler(ListResourcesRequestSchema, async (request) => {
+  await awaitStartupGraceIfFirstCall('resources');
   if (!upstreamSupports('resources')) return { resources: [] };
   try {
     return await upstreamClient.listResources(request.params);
@@ -215,6 +297,7 @@ downstreamServer.setRequestHandler(ReadResourceRequestSchema, async (request) =>
 // --- prompts ---------------------------------------------------------------
 
 downstreamServer.setRequestHandler(ListPromptsRequestSchema, async (request) => {
+  await awaitStartupGraceIfFirstCall('prompts');
   if (!upstreamSupports('prompts')) return { prompts: [] };
   try {
     return await upstreamClient.listPrompts(request.params);
